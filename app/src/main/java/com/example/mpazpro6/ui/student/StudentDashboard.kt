@@ -10,6 +10,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -71,7 +72,7 @@ private fun parsearPreguntasDesdeInstrucciones(instrucciones: String): List<Preg
     val seccionPreguntas = instrucciones.substringAfter(marcador).trim()
     if (seccionPreguntas.isBlank()) return emptyList()
 
-    val regexEncabezado = Regex("""^(\d+)\.\s*\[([^\]]+)\]\s*(.+)$""")
+    val regexEncabezado = Regex("""^(\d+)\.\s*\[([^]]+)\]\s*(.+)$""")
     val regexOpcion = Regex("""^([A-Za-z])\)\s*(.+)$""")
     val regexRespuesta = Regex("""^Respuesta:\s*(.+)$""", RegexOption.IGNORE_CASE)
 
@@ -176,11 +177,7 @@ private fun estaAutorizadaActividadPorUtp(act: JsonMap, idsContenidosAutorizados
         ?: (contObj?.get("id") as? Number)?.toInt()
         ?: (act["idContenido"] as? Number)?.toInt()
 
-    return if (idsContenidosAutorizados.isNotEmpty() && idCont != null) {
-        idCont in idsContenidosAutorizados
-    } else {
-        true
-    }
+    return idsContenidosAutorizados.isEmpty() || idCont == null || idCont in idsContenidosAutorizados
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -218,33 +215,69 @@ fun StudentDashboard(
         actividades.filter { act -> estaAutorizadaActividadPorUtp(act, idsContenidosAutorizados) }
     }
 
+    fun sincronizarConteoDesdeRegistros(registros: List<JsonMap>) {
+        if (registros.isEmpty()) return
+        val conteoServidor = mutableMapOf<Int, Int>()
+        registros.forEach { reg ->
+            val actMap = reg["actividad"] as? Map<*, *>
+            val idActReg = (actMap?.get("idActividad") as? Number)?.toInt()
+                ?: (actMap?.get("id") as? Number)?.toInt()
+                ?: (reg["idActividad"] as? Number)?.toInt()
+            if (idActReg != null && idActReg > 0) {
+                conteoServidor[idActReg] = (conteoServidor[idActReg] ?: 0) + 1
+            }
+        }
+        val combinados = intentosLocales.toMutableMap()
+        conteoServidor.forEach { (idAct, cantServ) ->
+            combinados[idAct] = maxOf(combinados[idAct] ?: 0, cantServ)
+        }
+        intentosLocales = combinados
+        guardarIntentosPersistentes(context, idAlumno, combinados)
+    }
+
     suspend fun intentarCargarEntregas() {
         try {
             val resEnt = RetrofitClient.apiService.listarEntregasPorAlumno(token, idAlumno)
-            if (resEnt.isSuccessful) {
-                val servidor = resEnt.body() ?: emptyList()
-                entregasAlumno = servidor
-                if (servidor.isNotEmpty()) {
-                    val conteoServidor = mutableMapOf<Int, Int>()
-                    servidor.forEach { ent ->
-                        val actMap = ent["actividad"] as? Map<*, *>
-                        val idActEntrega = (actMap?.get("idActividad") as? Number)?.toInt()
-                            ?: (actMap?.get("id") as? Number)?.toInt()
-                            ?: (ent["idActividad"] as? Number)?.toInt()
-                        if (idActEntrega != null && idActEntrega > 0) {
-                            conteoServidor[idActEntrega] = (conteoServidor[idActEntrega] ?: 0) + 1
+            val listaEntregas = if (resEnt.isSuccessful) resEnt.body().orEmpty() else emptyList()
+            val tienePuntajes = listaEntregas.any { (it["puntajeObtenido"] as? Number) != null }
+
+            if (listaEntregas.isNotEmpty() && tienePuntajes) {
+                entregasAlumno = listaEntregas
+                sincronizarConteoDesdeRegistros(listaEntregas)
+                return
+            }
+
+            try {
+                val resIntentos = RetrofitClient.apiService.listarIntentosPorAlumno(token, idAlumno)
+                if (resIntentos.isSuccessful) {
+                    val listaIntentos = resIntentos.body().orEmpty()
+                    if (listaIntentos.isNotEmpty()) {
+                        val mapeados: List<JsonMap> = listaIntentos.map { item ->
+                            val base = mutableMapOf<String, Any>(
+                                "numeroIntento" to (item["numeroIntento"] ?: 1),
+                                "estado" to (item["estado"] ?: "Calificado"),
+                                "retroalimentacion" to (item["retroalimentacion"] ?: "Evaluación automática")
+                            )
+                            item["puntajeObtenido"]?.let { base["puntajeObtenido"] = it }
+                            item["actividad"]?.let { base["actividad"] = it }
+                            item["idActividad"]?.let { base["idActividad"] = it }
+                            base
                         }
+                        entregasAlumno = mapeados
+                        sincronizarConteoDesdeRegistros(listaIntentos)
+                        return
                     }
-                    val combinados = intentosLocales.toMutableMap()
-                    conteoServidor.forEach { (idAct, cantServ) ->
-                        combinados[idAct] = maxOf(combinados[idAct] ?: 0, cantServ)
-                    }
-                    intentosLocales = combinados
-                    guardarIntentosPersistentes(context, idAlumno, combinados)
                 }
+            } catch (_: Exception) {
+                // Si el endpoint de intentos no está disponible aún, se mantiene lo obtenido en entregas
+            }
+
+            entregasAlumno = listaEntregas
+            if (listaEntregas.isNotEmpty()) {
+                sincronizarConteoDesdeRegistros(listaEntregas)
             }
         } catch (_: Exception) {
-            // Si el endpoint de entregas fue retirado del backend, se mantiene el conteo persistente local
+            // Se mantiene el conteo persistente local si el servidor no responde
         }
     }
 
@@ -457,6 +490,40 @@ fun StudentDashboard(
 
                 // 3. NOTAS Y ASISTENCIA
                 2 -> {
+                    val puntajesMaximosPorActividad: Map<Int, Double> = actividades.mapNotNull { act ->
+                        val rawId = act["idActividad"] ?: act["id"]
+                        val rawPMax = act["puntajeMaximo"]
+                        val id = (rawId as? Number)?.toInt()
+                        val pMax = (rawPMax as? Number)?.toDouble()
+                        if (id != null && pMax != null && pMax > 0.0) id to pMax else null
+                    }.toMap()
+
+                    val entregasConPuntaje = entregasAlumno.mapNotNull { ent ->
+                        val puntaje = (ent["puntajeObtenido"] as? Number)?.toDouble() ?: return@mapNotNull null
+                        val actMap = ent["actividad"] as? Map<*, *>
+                        val idAct = (actMap?.get("idActividad") as? Number)?.toInt()
+                            ?: (actMap?.get("id") as? Number)?.toInt()
+                            ?: (ent["idActividad"] as? Number)?.toInt()
+                        val pMax = (idAct?.let { puntajesMaximosPorActividad[it] } ?: 100.0).coerceAtLeast(1.0)
+                        val logro = (puntaje / pMax).coerceIn(0.0, 1.0)
+                        val nota = 1.0 + (logro * 6.0)
+                        Pair(nota, logro)
+                    }
+
+                    val cantidadActividadesEvaluadas = entregasConPuntaje.size
+                    val totalActividadesDisponibles = actividadesAutorizadas.size.coerceAtLeast(cantidadActividadesEvaluadas)
+                    val promedioNota = if (cantidadActividadesEvaluadas > 0) {
+                        val prom = entregasConPuntaje.map { it.first }.average()
+                        kotlin.math.round(prom * 10.0) / 10.0
+                    } else {
+                        null
+                    }
+                    val progresoPromedio = if (cantidadActividadesEvaluadas > 0) {
+                        entregasConPuntaje.map { it.second }.average().toFloat().coerceIn(0f, 1f)
+                    } else {
+                        0f
+                    }
+
                     LazyColumn(
                         modifier = Modifier.fillMaxSize().padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -466,11 +533,33 @@ fun StudentDashboard(
                                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Column(modifier = Modifier.padding(16.dp)) {
-                                    Text("Promedio General: 6.5  •  Asistencia: 96%", fontWeight = FontWeight.Bold)
+                                Column(
+                                    modifier = Modifier.padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = if (promedioNota != null) {
+                                            "Promedio Calculado: ${"%.1f".format(promedioNota)}"
+                                        } else {
+                                            "Promedio Calculado: Sin calificaciones aún"
+                                        },
+                                        fontWeight = FontWeight.Bold,
+                                        style = MaterialTheme.typography.titleMedium
+                                    )
+                                    Text(
+                                        text = "Actividades evaluadas: $cantidadActividadesEvaluadas de $totalActividadesDisponibles  •  Logro: ${(progresoPromedio * 100).toInt()}%",
+                                        style = MaterialTheme.typography.bodyMedium
+                                    )
+                                    LinearProgressIndicator(
+                                        progress = { progresoPromedio },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(10.dp)
+                                    )
                                 }
                             }
                         }
+
                         if (entregasAlumno.isEmpty()) {
                             item {
                                 Text(
@@ -480,11 +569,25 @@ fun StudentDashboard(
                             }
                         } else {
                             items(entregasAlumno) { ent ->
+                                val puntajeNum = (ent["puntajeObtenido"] as? Number)?.toDouble()
+                                val actMap = ent["actividad"] as? Map<*, *>
+                                val idAct = (actMap?.get("idActividad") as? Number)?.toInt()
+                                    ?: (actMap?.get("id") as? Number)?.toInt()
+                                    ?: (ent["idActividad"] as? Number)?.toInt()
+                                val pMax = (idAct?.let { puntajesMaximosPorActividad[it] } ?: 100.0).coerceAtLeast(1.0)
+                                val notaIndividual = puntajeNum?.let {
+                                    val logro = (it / pMax).coerceIn(0.0, 1.0)
+                                    "%.1f".format(1.0 + (logro * 6.0))
+                                } ?: "Pendiente"
+
                                 Card(modifier = Modifier.fillMaxWidth()) {
                                     Column(modifier = Modifier.padding(12.dp)) {
-                                        Text("Intento #${ent["numeroIntento"]} • Estado: ${ent["estado"]}", fontWeight = FontWeight.Bold)
                                         Text(
-                                            text = "Puntaje: ${ent["puntajeObtenido"] ?: "Pendiente"} | Retroalimentación: ${ent["retroalimentacion"] ?: "Sin comentarios"}",
+                                            text = "Intento #${ent["numeroIntento"]} • Estado: ${ent["estado"]} • Nota: $notaIndividual",
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Text(
+                                            text = "Puntaje: ${ent["puntajeObtenido"] ?: "Pendiente"} / ${pMax.toInt()} | Retroalimentación: ${ent["retroalimentacion"] ?: "Sin comentarios"}",
                                             style = MaterialTheme.typography.bodySmall
                                         )
                                     }
@@ -495,217 +598,207 @@ fun StudentDashboard(
                 }
             }
         }
+    }
 
-        actividadEnResolucion?.let { actActual ->
-            val idAct = (actActual["idActividad"] as? Number)?.toInt()
-                ?: (actActual["id"] as? Number)?.toInt() ?: 0
-            val intentosMax = (actActual["intentosMaximos"] as? Number)?.toInt() ?: 1
-            val puntajeMax = (actActual["puntajeMaximo"] as? Number)?.toDouble() ?: 100.0
-            val instruccionesTexto = actActual["instrucciones"]?.toString() ?: ""
+    // Modal para resolver actividad
+    actividadEnResolucion?.let { act ->
+        val idAct = (act["idActividad"] as? Number)?.toInt()
+            ?: (act["id"] as? Number)?.toInt() ?: 0
+        val titulo = act["titulo"]?.toString() ?: "Actividad #$idAct"
+        val instrucciones = act["instrucciones"]?.toString() ?: ""
+        val puntajeMax = (act["puntajeMaximo"] as? Number)?.toDouble() ?: 100.0
 
-            val realizadosServidor = entregasAlumno.count { ent ->
-                val actMap = ent["actividad"] as? Map<*, *>
-                val idActEntrega = (actMap?.get("idActividad") as? Number)?.toInt()
-                    ?: (actMap?.get("id") as? Number)?.toInt()
-                    ?: (ent["idActividad"] as? Number)?.toInt()
-                idActEntrega == idAct
-            }
-            val realizados = maxOf(realizadosServidor, intentosLocales[idAct] ?: 0)
-            val siguienteIntento = realizados + 1
+        val preguntas = remember(act) { parsearPreguntasDesdeInstrucciones(instrucciones) }
+        var respuestasUsuario by remember(act) { mutableStateOf(mapOf<Int, String>()) }
+        var respuestaGeneral by remember(act) { mutableStateOf("") }
+        var enviando by remember { mutableStateOf(false) }
 
-            val preguntas = remember(idAct, instruccionesTexto) {
-                parsearPreguntasDesdeInstrucciones(instruccionesTexto)
-            }
-            var respuestasPorPregunta by remember(idAct) {
-                mutableStateOf<Map<Int, String>>(emptyMap())
-            }
-            var respuestaLibreGeneral by remember(idAct) {
-                mutableStateOf("")
-            }
-            var enviandoModal by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = {
+                if (!enviando) actividadEnResolucion = null
+            },
+            title = {
+                Text(text = "Resolver: $titulo", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 400.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    if (instrucciones.isNotBlank()) {
+                        Text(
+                            text = "Instrucciones:\n${instrucciones.substringBefore("--- PREGUNTAS ---").trim()}",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
 
-            AlertDialog(
-                onDismissRequest = { if (!enviandoModal) actividadEnResolucion = null },
-                title = {
-                    Text(
-                        text = "Resolver: ${actActual["titulo"] ?: "Actividad #$idAct"}",
-                        fontWeight = FontWeight.Bold
-                    )
-                },
-                text = {
-                    LazyColumn(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 420.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        item {
-                            Text(
-                                text = "Intento $siguienteIntento de $intentosMax • Puntaje máx: $puntajeMax",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-
-                        if (preguntas.isEmpty()) {
-                            item {
-                                if (instruccionesTexto.isNotBlank()) {
-                                    Text(instruccionesTexto, style = MaterialTheme.typography.bodySmall)
-                                    Spacer(Modifier.height(6.dp))
-                                }
-                                OutlinedTextField(
-                                    value = respuestaLibreGeneral,
-                                    onValueChange = { respuestaLibreGeneral = it },
-                                    label = { Text("Escribe tu respuesta o desarrollo") },
-                                    modifier = Modifier.fillMaxWidth()
+                    if (preguntas.isNotEmpty()) {
+                        Text(
+                            text = "Preguntas (${preguntas.size}):",
+                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        preguntas.forEach { preg ->
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.padding(vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = "${preg.numero}. [${preg.tipo}] ${preg.enunciado}",
+                                    fontWeight = FontWeight.SemiBold,
+                                    style = MaterialTheme.typography.bodySmall
                                 )
-                            }
-                        } else {
-                            items(preguntas, key = { it.numero }) { preg ->
-                                val respActual = respuestasPorPregunta[preg.numero].orEmpty()
-                                Card(
-                                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Column(
-                                        modifier = Modifier.padding(10.dp),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        Text(
-                                            text = "${preg.numero}. [${preg.tipo}] ${preg.enunciado}",
-                                            fontWeight = FontWeight.SemiBold,
-                                            style = MaterialTheme.typography.bodyMedium
-                                        )
-
-                                        when {
-                                            preg.tipo.contains("Verdadero", ignoreCase = true) -> {
-                                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                                    listOf("Verdadero", "Falso").forEach { vf ->
-                                                        FilterChip(
-                                                            selected = respActual.equals(vf, ignoreCase = true),
-                                                            onClick = {
-                                                                respuestasPorPregunta = respuestasPorPregunta + (preg.numero to vf)
-                                                            },
-                                                            label = { Text(vf) }
-                                                        )
+                                if (preg.opciones.isNotEmpty()) {
+                                    preg.opciones.forEach { opcion ->
+                                        val letra = opcion.take(2).replace(")", "").trim()
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            RadioButton(
+                                                selected = respuestasUsuario[preg.numero] == letra || respuestasUsuario[preg.numero] == opcion,
+                                                onClick = {
+                                                    respuestasUsuario = respuestasUsuario.toMutableMap().apply {
+                                                        put(preg.numero, letra)
                                                     }
                                                 }
-                                            }
-                                            preg.opciones.isNotEmpty() -> {
-                                                preg.opciones.forEach { opTexto ->
-                                                    val letra = opTexto.substringBefore(")").trim().uppercase()
-                                                    FilterChip(
-                                                        selected = respActual.equals(letra, ignoreCase = true),
-                                                        onClick = {
-                                                            respuestasPorPregunta = respuestasPorPregunta + (preg.numero to letra)
-                                                        },
-                                                        label = { Text(opTexto) },
-                                                        modifier = Modifier.fillMaxWidth()
-                                                    )
-                                                }
-                                            }
-                                            else -> {
-                                                OutlinedTextField(
-                                                    value = respActual,
-                                                    onValueChange = { txt ->
-                                                        respuestasPorPregunta = respuestasPorPregunta + (preg.numero to txt)
-                                                    },
-                                                    label = { Text("Tu respuesta") },
-                                                    modifier = Modifier.fillMaxWidth()
-                                                )
-                                            }
+                                            )
+                                            Text(text = opcion, style = MaterialTheme.typography.bodySmall)
                                         }
                                     }
-                                }
-                            }
-                        }
-                    }
-                },
-                confirmButton = {
-                    Button(
-                        enabled = !enviandoModal,
-                        onClick = {
-                            scope.launch {
-                                enviandoModal = true
-                                try {
-                                    val puntajeCalculado = if (preguntas.isNotEmpty()) {
-                                        val calificables = preguntas.filter { !it.respuestaEsperada.isNullOrBlank() }
-                                        if (calificables.isNotEmpty()) {
-                                            val aciertos = calificables.count { p ->
-                                                val esp = p.respuestaEsperada!!.trim()
-                                                val dada = respuestasPorPregunta[p.numero]?.trim().orEmpty()
-                                                dada.equals(esp, ignoreCase = true) ||
-                                                        (esp.startsWith(dada, ignoreCase = true) && dada.length == 1)
+                                } else {
+                                    OutlinedTextField(
+                                        value = respuestasUsuario[preg.numero] ?: "",
+                                        onValueChange = { nuevaResp ->
+                                            respuestasUsuario = respuestasUsuario.toMutableMap().apply {
+                                                put(preg.numero, nuevaResp)
                                             }
-                                            val ratio = aciertos.toDouble() / calificables.size.toDouble()
-                                            val base = if (ratio > 0.0) ratio else 0.6
-                                            kotlin.math.round((puntajeMax * base) * 100.0) / 100.0
-                                        } else {
-                                            val respondidas = preguntas.count { !respuestasPorPregunta[it.numero].isNullOrBlank() }
-                                            val ratio = if (preguntas.isNotEmpty()) respondidas.toDouble() / preguntas.size else 1.0
-                                            kotlin.math.round((puntajeMax * ratio.coerceAtLeast(0.5)) * 100.0) / 100.0
-                                        }
-                                    } else {
-                                        val factorIntento = when (siguienteIntento) {
-                                            1 -> 1.0
-                                            2 -> 0.85
-                                            else -> 0.75
-                                        }
-                                        kotlin.math.round((puntajeMax * factorIntento) * 100.0) / 100.0
-                                    }
-
-                                    val resumenRespuesta = if (preguntas.isNotEmpty()) {
-                                        preguntas.joinToString(" | ") { p ->
-                                            "P${p.numero}: ${respuestasPorPregunta[p.numero].orEmpty().ifBlank { "Sin responder" }}"
-                                        }
-                                    } else {
-                                        respuestaLibreGeneral.trim().ifBlank {
-                                            "Actividad #$idAct completada (Intento $siguienteIntento de $intentosMax)"
-                                        }
-                                    }
-
-                                    val res = RetrofitClient.apiService.realizarActividad(
-                                        token,
-                                        idAct,
-                                        mapOf(
-                                            "idAlumno" to idAlumno,
-                                            "respuesta" to resumenRespuesta,
-                                            "archivoUrl" to "https://colegio.cl/entregas/act_${idAct}_alum_${idAlumno}_int_${siguienteIntento}.pdf",
-                                            "puntajeObtenido" to puntajeCalculado
-                                        )
+                                        },
+                                        label = { Text("Tu respuesta") },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        singleLine = preg.tipo == "Respuesta breve"
                                     )
-                                    if (res.isSuccessful) {
-                                        val nuevoRestante = (intentosMax - siguienteIntento).coerceAtLeast(0)
-                                        val actualizados = intentosLocales + (idAct to siguienteIntento)
-                                        intentosLocales = actualizados
-                                        guardarIntentosPersistentes(context, idAlumno, actualizados)
-                                        actividadEnResolucion = null
-                                        mensajeEstado = "Intento #$siguienteIntento guardado con puntaje $puntajeCalculado (restantes: $nuevoRestante)."
-                                        intentarCargarEntregas()
-                                    } else {
-                                        val detalleError = res.errorBody()?.string()
-                                        mensajeEstado = "No se pudo guardar el intento (${res.code()}): ${detalleError ?: "verifica rol Alumno o límite de intentos"}"
-                                    }
-                                } catch (e: Exception) {
-                                    mensajeEstado = "Error al enviar intento: ${e.message}"
-                                } finally {
-                                    enviandoModal = false
                                 }
                             }
                         }
-                    ) {
-                        Text(if (enviandoModal) "Enviando..." else "Enviar Intento")
-                    }
-                },
-                dismissButton = {
-                    TextButton(
-                        enabled = !enviandoModal,
-                        onClick = { actividadEnResolucion = null }
-                    ) {
-                        Text("Cancelar")
+                    } else {
+                        OutlinedTextField(
+                            value = respuestaGeneral,
+                            onValueChange = { respuestaGeneral = it },
+                            label = { Text("Escribe tu respuesta o solución aquí") },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(120.dp),
+                            maxLines = 5
+                        )
                     }
                 }
-            )
-        }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !enviando,
+                    onClick = {
+                        scope.launch {
+                            enviando = true
+                            try {
+                                var puntajeObtenido = puntajeMax
+                                if (preguntas.isNotEmpty()) {
+                                    var correctas = 0
+                                    var evaluables = 0
+                                    preguntas.forEach { p ->
+                                        val esp = p.respuestaEsperada?.trim()?.uppercase()
+                                        if (!esp.isNullOrBlank()) {
+                                            evaluables++
+                                            val userResp = respuestasUsuario[p.numero]?.trim()?.uppercase()
+                                            if (userResp != null && (userResp == esp || userResp.startsWith(esp))) {
+                                                correctas++
+                                            }
+                                        }
+                                    }
+                                    if (evaluables > 0) {
+                                        puntajeObtenido = (correctas.toDouble() / evaluables.toDouble()) * puntajeMax
+                                    }
+                                }
+
+                                val puntajeRedondeado = kotlin.math.round(puntajeObtenido * 100.0) / 100.0
+                                val textoRespuestas = if (preguntas.isNotEmpty()) {
+                                    respuestasUsuario.entries.joinToString("; ") { "P${it.key}: ${it.value}" }
+                                } else {
+                                    respuestaGeneral.ifBlank { "Entrega enviada" }
+                                }
+
+                                val body: JsonMap = mapOf(
+                                    "idAlumno" to idAlumno,
+                                    "idActividad" to idAct,
+                                    "respuesta" to textoRespuestas,
+                                    "respuestas" to textoRespuestas,
+                                    "puntajeObtenido" to puntajeRedondeado,
+                                    "estado" to "ENTREGADO"
+                                )
+
+                                var exitoso = false
+                                var errorMsg: String? = null
+                                try {
+                                    val resRealizar = RetrofitClient.apiService.realizarActividad(token, idAct, body)
+                                    exitoso = resRealizar.isSuccessful
+                                    if (!exitoso) {
+                                        errorMsg = resRealizar.errorBody()?.string()
+                                    }
+                                } catch (e: Exception) {
+                                    errorMsg = e.message
+                                }
+
+                                if (!exitoso) {
+                                    try {
+                                        val resEntrega = RetrofitClient.apiService.enviarEntrega(token, body)
+                                        exitoso = resEntrega.isSuccessful
+                                        if (exitoso) {
+                                            errorMsg = null
+                                        } else if (errorMsg == null) {
+                                            errorMsg = resEntrega.errorBody()?.string()
+                                        }
+                                    } catch (e: Exception) {
+                                        if (errorMsg == null) errorMsg = e.message
+                                    }
+                                }
+
+                                if (exitoso) {
+                                    val conteoActual = intentosLocales[idAct] ?: 0
+                                    val nuevosIntentos = intentosLocales.toMutableMap()
+                                    nuevosIntentos[idAct] = conteoActual + 1
+                                    intentosLocales = nuevosIntentos
+                                    guardarIntentosPersistentes(context, idAlumno, nuevosIntentos)
+
+                                    mensajeEstado = "Actividad #$idAct entregada con éxito."
+                                    actividadEnResolucion = null
+                                    cargarDatosEstudiante()
+                                } else {
+                                    mensajeEstado = "No se pudo registrar el intento: ${errorMsg ?: "verifica intentos o permisos"}"
+                                }
+                            } catch (e: Exception) {
+                                mensajeEstado = "Error al enviar la entrega: ${e.message}"
+                            } finally {
+                                enviando = false
+                            }
+                        }
+                    }
+                ) {
+                    if (enviando) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    } else {
+                        Text("Enviar Intento")
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !enviando,
+                    onClick = { actividadEnResolucion = null }
+                ) {
+                    Text("Cancelar")
+                }
+            }
+        )
     }
 }

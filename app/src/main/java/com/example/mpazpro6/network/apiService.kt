@@ -109,4 +109,10 @@ interface ApiService {
         @Header("Authorization") token: String,
         @Path("idInforme") idInforme: Int
     ): Response<ResponseBody>
+
+    @GET("api/actividades/intentos/alumno/{idAlumno}")
+    suspend fun listarIntentosPorAlumno(
+        @Header("Authorization") token: String,
+        @Path("idAlumno") idAlumno: Int
+    ): Response<List<JsonMap>>
 }
