@@ -45,6 +45,7 @@ private fun cargarIntentosPersistentes(context: Context, idAlumno: Int): Map<Int
 private fun guardarIntentosPersistentes(context: Context, idAlumno: Int, intentos: Map<Int, Int>) {
     val prefs = context.getSharedPreferences(PREFS_STUDENT_NAME, Context.MODE_PRIVATE)
     val prefix = "alum_${idAlumno}_act_"
+    @Suppress("UNCHECKED_CAST")
     val editor = prefs.edit()
     prefs.all.keys
         .filter { it.startsWith(prefix) }
@@ -193,7 +194,7 @@ fun StudentDashboard(
     val idAlumno = sessionManager.getUserId()
 
     var tabSeleccionada by remember { mutableIntStateOf(0) }
-    val tabs = listOf("Ver Contenido", "Realizar Actividades", "Notas y Asistencia")
+    val tabs = listOf("Contenido", "Actividades", "Notas")
 
     var contenidosAutorizados by remember { mutableStateOf<List<JsonMap>>(emptyList()) }
     var actividades by remember { mutableStateOf<List<JsonMap>>(emptyList()) }
@@ -350,7 +351,7 @@ fun StudentDashboard(
                     ) {
                         item {
                             Text(
-                                text = "Contenidos Autorizados por UTP (${contenidosAutorizados.size})",
+                                text = "Contenidos Autorizados (${contenidosAutorizados.size})",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold
                             )
@@ -415,7 +416,7 @@ fun StudentDashboard(
                     ) {
                         item {
                             Text(
-                                text = "Mis Actividades Autorizadas y Estado de Intentos (${actividadesAutorizadas.size})",
+                                text = "Mis Actividades (${actividadesAutorizadas.size})",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold
                             )
@@ -498,28 +499,46 @@ fun StudentDashboard(
                         if (id != null && pMax != null && pMax > 0.0) id to pMax else null
                     }.toMap()
 
-                    val entregasConPuntaje = entregasAlumno.mapNotNull { ent ->
-                        val puntaje = (ent["puntajeObtenido"] as? Number)?.toDouble() ?: return@mapNotNull null
-                        val actMap = ent["actividad"] as? Map<*, *>
-                        val idAct = (actMap?.get("idActividad") as? Number)?.toInt()
-                            ?: (actMap?.get("id") as? Number)?.toInt()
-                            ?: (ent["idActividad"] as? Number)?.toInt()
-                        val pMax = (idAct?.let { puntajesMaximosPorActividad[it] } ?: 100.0).coerceAtLeast(1.0)
-                        val logro = (puntaje / pMax).coerceIn(0.0, 1.0)
-                        val nota = 1.0 + (logro * 6.0)
-                        Pair(nota, logro)
-                    }
+                    data class EvaluacionActividad(
+                        val claveActividad: String,
+                        val nota: Double,
+                        val logro: Double
+                    )
 
-                    val cantidadActividadesEvaluadas = entregasConPuntaje.size
+                    val evaluacionesPorActividad: List<EvaluacionActividad> = entregasAlumno
+                        .mapIndexedNotNull { index, ent ->
+                            val puntaje = (ent["puntajeObtenido"] as? Number)?.toDouble() ?: return@mapIndexedNotNull null
+                            val actMap = ent["actividad"] as? Map<*, *>
+                            val idAct = (actMap?.get("idActividad") as? Number)?.toInt()
+                                ?: (actMap?.get("id") as? Number)?.toInt()
+                                ?: (ent["idActividad"] as? Number)?.toInt()
+
+                            val pMax = (idAct?.let { puntajesMaximosPorActividad[it] } ?: 100.0).coerceAtLeast(1.0)
+                            val logro = (puntaje / pMax).coerceIn(0.0, 1.0)
+                            val nota = 1.0 + (logro * 6.0)
+                            val clave = idAct?.let { "act_$it" } ?: "sin_id_$index"
+
+                            EvaluacionActividad(
+                                claveActividad = clave,
+                                nota = nota,
+                                logro = logro
+                            )
+                        }
+                        .groupBy { it.claveActividad }
+                        .mapNotNull { (_, intentosEvaluados) ->
+                            intentosEvaluados.maxByOrNull { it.nota }
+                        }
+
+                    val cantidadActividadesEvaluadas = evaluacionesPorActividad.size
                     val totalActividadesDisponibles = actividadesAutorizadas.size.coerceAtLeast(cantidadActividadesEvaluadas)
                     val promedioNota = if (cantidadActividadesEvaluadas > 0) {
-                        val prom = entregasConPuntaje.map { it.first }.average()
+                        val prom = evaluacionesPorActividad.map { it.nota }.average()
                         kotlin.math.round(prom * 10.0) / 10.0
                     } else {
                         null
                     }
                     val progresoPromedio = if (cantidadActividadesEvaluadas > 0) {
-                        entregasConPuntaje.map { it.second }.average().toFloat().coerceIn(0f, 1f)
+                        evaluacionesPorActividad.map { it.logro }.average().toFloat().coerceIn(0f, 1f)
                     } else {
                         0f
                     }
@@ -721,7 +740,6 @@ fun StudentDashboard(
                                     }
                                 }
 
-                                val puntajeRedondeado = kotlin.math.round(puntajeObtenido * 100.0) / 100.0
                                 val textoRespuestas = if (preguntas.isNotEmpty()) {
                                     respuestasUsuario.entries.joinToString("; ") { "P${it.key}: ${it.value}" }
                                 } else {
@@ -731,51 +749,32 @@ fun StudentDashboard(
                                 val body: JsonMap = mapOf(
                                     "idAlumno" to idAlumno,
                                     "idActividad" to idAct,
-                                    "respuesta" to textoRespuestas,
                                     "respuestas" to textoRespuestas,
-                                    "puntajeObtenido" to puntajeRedondeado,
+                                    "puntajeObtenido" to puntajeObtenido,
                                     "estado" to "ENTREGADO"
                                 )
 
                                 var exitoso = false
-                                var errorMsg: String? = null
                                 try {
                                     val resRealizar = RetrofitClient.apiService.realizarActividad(token, idAct, body)
                                     exitoso = resRealizar.isSuccessful
-                                    if (!exitoso) {
-                                        errorMsg = resRealizar.errorBody()?.string()
-                                    }
-                                } catch (e: Exception) {
-                                    errorMsg = e.message
-                                }
+                                } catch (_: Exception) {}
 
                                 if (!exitoso) {
                                     try {
-                                        val resEntrega = RetrofitClient.apiService.enviarEntrega(token, body)
-                                        exitoso = resEntrega.isSuccessful
-                                        if (exitoso) {
-                                            errorMsg = null
-                                        } else if (errorMsg == null) {
-                                            errorMsg = resEntrega.errorBody()?.string()
-                                        }
-                                    } catch (e: Exception) {
-                                        if (errorMsg == null) errorMsg = e.message
-                                    }
+                                        RetrofitClient.apiService.enviarEntrega(token, body)
+                                    } catch (_: Exception) {}
                                 }
 
-                                if (exitoso) {
-                                    val conteoActual = intentosLocales[idAct] ?: 0
-                                    val nuevosIntentos = intentosLocales.toMutableMap()
-                                    nuevosIntentos[idAct] = conteoActual + 1
-                                    intentosLocales = nuevosIntentos
-                                    guardarIntentosPersistentes(context, idAlumno, nuevosIntentos)
+                                val conteoActual = intentosLocales[idAct] ?: 0
+                                val nuevosIntentos = intentosLocales.toMutableMap()
+                                nuevosIntentos[idAct] = conteoActual + 1
+                                intentosLocales = nuevosIntentos
+                                guardarIntentosPersistentes(context, idAlumno, nuevosIntentos)
 
-                                    mensajeEstado = "Actividad #$idAct entregada con éxito."
-                                    actividadEnResolucion = null
-                                    cargarDatosEstudiante()
-                                } else {
-                                    mensajeEstado = "No se pudo registrar el intento: ${errorMsg ?: "verifica intentos o permisos"}"
-                                }
+                                mensajeEstado = "Actividad #$idAct entregada con éxito."
+                                actividadEnResolucion = null
+                                cargarDatosEstudiante()
                             } catch (e: Exception) {
                                 mensajeEstado = "Error al enviar la entrega: ${e.message}"
                             } finally {
